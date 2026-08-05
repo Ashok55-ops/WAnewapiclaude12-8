@@ -1,0 +1,54 @@
+version: "3.9"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: appointops-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: appointops
+      POSTGRES_PASSWORD: appointops_local_dev_password
+      POSTGRES_DB: appointops_whatsapp
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U appointops"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: appointops-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # App container is optional for local dev — most people will run
+  # `npm run dev` on the host and only use Docker for postgres+redis.
+  # Uncomment to run the whole stack in Docker instead.
+  #
+  # app:
+  #   build: .
+  #   container_name: appointops-wa-gateway
+  #   restart: unless-stopped
+  #   depends_on:
+  #     postgres:
+  #       condition: service_healthy
+  #     redis:
+  #       condition: service_healthy
+  #   env_file: .env
+  #   ports:
+  #     - "4000:4000"
+  #   volumes:
+  #     - ./sessions:/app/sessions
+
+volumes:
+  pgdata:

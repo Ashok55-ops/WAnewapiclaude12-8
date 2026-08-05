@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>AppointOps WhatsApp — Connect</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+  :root {
+    --green: #25D366;
+    --dark: #111b21;
+    --panel: #202c33;
+    --border: #2a3942;
+    --text: #e9edef;
+    --muted: #8696a0;
+    --danger: #e35a5a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    background: var(--dark);
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    padding: 24px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 32px;
+    width: 100%;
+    max-width: 460px;
+  }
+  h1 {
+    font-size: 20px;
+    margin: 0 0 4px;
+  }
+  p.sub {
+    color: var(--muted);
+    margin: 0 0 24px;
+    font-size: 14px;
+  }
+  label {
+    display: block;
+    font-size: 13px;
+    color: var(--muted);
+    margin-bottom: 6px;
+  }
+  input, textarea {
+    width: 100%;
+    background: var(--dark);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    color: var(--text);
+    padding: 10px 12px;
+    font-size: 14px;
+    margin-bottom: 16px;
+  }
+  button {
+    background: var(--green);
+    color: #05231a;
+    border: none;
+    border-radius: 8px;
+    padding: 11px 18px;
+    font-weight: 600;
+    font-size: 14px;
+    cursor: pointer;
+    width: 100%;
+  }
+  button.secondary {
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--text);
+  }
+  button.danger {
+    background: var(--danger);
+    color: #2a0a0a;
+  }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--dark);
+    border: 1px solid var(--border);
+    margin-bottom: 20px;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.connected { background: var(--green); }
+  .dot.pending { background: #f0b429; }
+  .dot.error { background: var(--danger); }
+
+  .qr-box {
+    background: #fff;
+    border-radius: 12px;
+    padding: 16px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 20px;
+    min-height: 260px;
+  }
+  .qr-box img { width: 100%; max-width: 260px; display: block; }
+  .qr-box .loading { color: #666; font-size: 13px; text-align: center; }
+
+  .connected-panel {
+    text-align: center;
+    padding: 24px 0;
+  }
+  .connected-panel .check {
+    font-size: 40px;
+    margin-bottom: 8px;
+  }
+  .waid {
+    font-size: 13px;
+    color: var(--muted);
+    word-break: break-all;
+    margin-bottom: 20px;
+  }
+  .hidden { display: none !important; }
+  .row { display: flex; gap: 10px; }
+  .row button { flex: 1; }
+  .footer-link {
+    text-align: center;
+    margin-top: 14px;
+    font-size: 12px;
+  }
+  .footer-link a { color: var(--muted); cursor: pointer; text-decoration: underline; }
+  .toast {
+    font-size: 13px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    margin-bottom: 16px;
+  }
+  .toast.success { background: rgba(37,211,102,0.12); color: var(--green); }
+  .toast.error { background: rgba(227,90,90,0.12); color: var(--danger); }
+</style>
+</head>
+<body>
+
+  <!-- ===================== TOKEN ENTRY SCREEN ===================== -->
+  <div class="card" id="tokenScreen">
+    <h1>Connect your WhatsApp</h1>
+    <p class="sub">Paste your merchant access token to continue.</p>
+    <label for="tokenInput">Access token</label>
+    <input id="tokenInput" type="password" placeholder="Bearer token from your CRM login" />
+    <button onclick="saveToken()">Continue</button>
+  </div>
+
+  <!-- ===================== MAIN DASHBOARD ===================== -->
+  <div class="card hidden" id="mainScreen">
+    <h1>WhatsApp Connection</h1>
+    <p class="sub">Scan the QR code below with your phone to link your WhatsApp number.</p>
+
+    <div id="badge" class="badge"><span class="dot pending"></span><span id="badgeText">Checking status…</span></div>
+
+    <div id="toast"></div>
+
+    <!-- QR pending state -->
+    <div id="qrSection">
+      <div class="qr-box" id="qrBox">
+        <div class="loading">Generating QR code…</div>
+      </div>
+      <button class="secondary" onclick="fetchQr()">Refresh QR</button>
+    </div>
+
+    <!-- Connected state -->
+    <div id="connectedSection" class="hidden">
+      <div class="connected-panel">
+        <div class="check">✅</div>
+        <div><strong>WhatsApp Connected</strong></div>
+        <div class="waid" id="waidText"></div>
+      </div>
+
+      <label for="testJid">Send a test message — recipient WhatsApp number</label>
+      <input id="testJid" placeholder="e.g. 919999999999" />
+      <label for="testMsg">Message</label>
+      <textarea id="testMsg" rows="3">Hi, this is a test message from AppointOps 👋</textarea>
+      <button onclick="sendTest()">Send Test Message</button>
+
+      <div class="row" style="margin-top:12px;">
+        <button class="secondary" onclick="refreshStatus()">Refresh</button>
+        <button class="danger" onclick="logout()">Disconnect</button>
+      </div>
+    </div>
+
+    <div class="footer-link"><a onclick="changeToken()">Use a different token</a></div>
+  </div>
+
+<script>
+  const API_BASE = window.location.origin + "/api/v1/whatsapp";
+  let pollTimer = null;
+
+  function getToken() { return localStorage.getItem("appointops_token"); }
+
+  function saveToken() {
+    const val = document.getElementById("tokenInput").value.trim();
+    if (!val) return;
+    localStorage.setItem("appointops_token", val);
+    showMainScreen();
+  }
+
+  function changeToken() {
+    localStorage.removeItem("appointops_token");
+    clearInterval(pollTimer);
+    document.getElementById("mainScreen").classList.add("hidden");
+    document.getElementById("tokenScreen").classList.remove("hidden");
+  }
+
+  function showMainScreen() {
+    document.getElementById("tokenScreen").classList.add("hidden");
+    document.getElementById("mainScreen").classList.remove("hidden");
+    fetchQr();
+    pollTimer = setInterval(refreshStatus, 3000);
+  }
+
+  function setBadge(state, text) {
+    const dot = document.querySelector("#badge .dot");
+    dot.className = "dot " + state;
+    document.getElementById("badgeText").textContent = text;
+  }
+
+  function showToast(message, type) {
+    const el = document.getElementById("toast");
+    el.innerHTML = `<div class="toast ${type}">${message}</div>`;
+    setTimeout(() => { el.innerHTML = ""; }, 4000);
+  }
+
+  async function authedFetch(path, opts = {}) {
+    const res = await fetch(API_BASE + path, {
+      ...opts,
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + getToken(),
+        ...(opts.headers || {}),
+      },
+    });
+    if (res.status === 401) {
+      showToast("Session expired — please re-enter your token.", "error");
+      changeToken();
+      throw new Error("Unauthorized");
+    }
+    return res;
+  }
+
+  async function fetchQr() {
+    document.getElementById("qrBox").innerHTML = '<div class="loading">Generating QR code…</div>';
+    try {
+      const res = await authedFetch("/qr");
+      const data = await res.json();
+
+      if (data.status === "CONNECTED") {
+        showConnected(data.waJid);
+        return;
+      }
+      if (data.qr) {
+        document.getElementById("qrBox").innerHTML = `<img src="${data.qr}" alt="Scan with WhatsApp" />`;
+        setBadge("pending", "Waiting for scan — open WhatsApp > Linked Devices");
+      } else {
+        document.getElementById("qrBox").innerHTML = '<div class="loading">Still initializing… click Refresh in a few seconds.</div>';
+        setBadge("pending", "Initializing…");
+      }
+    } catch (e) {
+      if (e.message !== "Unauthorized") {
+        document.getElementById("qrBox").innerHTML = '<div class="loading">Could not load QR. Click Refresh.</div>';
+        setBadge("error", "Connection error");
+      }
+    }
+  }
+
+  async function refreshStatus() {
+    try {
+      const res = await authedFetch("/status");
+      const data = await res.json();
+      if (data.status === "CONNECTED") {
+        showConnected(data.waJid);
+      } else if (data.status === "QR_READY") {
+        setBadge("pending", "Waiting for scan…");
+      } else if (data.status === "RECONNECTING") {
+        setBadge("pending", "Reconnecting…");
+      } else {
+        setBadge("error", data.status || "Disconnected");
+      }
+    } catch (e) { /* handled in authedFetch */ }
+  }
+
+  function showConnected(waJid) {
+    document.getElementById("qrSection").classList.add("hidden");
+    document.getElementById("connectedSection").classList.remove("hidden");
+    document.getElementById("waidText").textContent = waJid ? waJid.replace("@s.whatsapp.net", "") : "";
+    setBadge("connected", "Connected");
+  }
+
+  async function sendTest() {
+    const jidRaw = document.getElementById("testJid").value.trim();
+    const msg = document.getElementById("testMsg").value.trim();
+    if (!jidRaw || !msg) return showToast("Enter a number and message.", "error");
+
+    const waJid = jidRaw.includes("@") ? jidRaw : jidRaw + "@s.whatsapp.net";
+
+    try {
+      const res = await authedFetch("/send-text", {
+        method: "POST",
+        body: JSON.stringify({ waJid, template: msg, tier: "TRANSACTIONAL" }),
+      });
+      if (res.ok) {
+        showToast("Message queued — it will arrive in a few seconds.", "success");
+      } else {
+        const err = await res.json();
+        showToast(err.error || "Failed to send.", "error");
+      }
+    } catch (e) { /* handled */ }
+  }
+
+  async function logout() {
+    if (!confirm("Disconnect this WhatsApp number? You will need to scan a new QR code to reconnect.")) return;
+    try {
+      await authedFetch("/logout", { method: "DELETE" });
+      document.getElementById("connectedSection").classList.add("hidden");
+      document.getElementById("qrSection").classList.remove("hidden");
+      showToast("Disconnected.", "success");
+      fetchQr();
+    } catch (e) { /* handled */ }
+  }
+
+  // Boot
+  if (getToken()) {
+    showMainScreen();
+  }
+</script>
+</body>
+</html>

@@ -1,0 +1,185 @@
+// ============================================================================
+// AppointOps WhatsApp Gateway — Prisma Schema
+// Multi-tenant design: every child table carries merchantId as a foreign key.
+// No query should ever run without a merchantId filter — enforced in
+// middleware (see src/middleware/tenant.middleware.ts), not just here.
+// ============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ----------------------------------------------------------------------------
+// Merchant = one tenant = one business using AppointOps CRM.
+// ----------------------------------------------------------------------------
+model Merchant {
+  id        String   @id @default(uuid())
+  name      String
+  email     String   @unique
+  phone     String?
+  role      Role     @default(MERCHANT_ADMIN)
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  waSession WaSession?
+  contacts  Contact[]
+  messages  Message[]
+  logs      Log[]
+
+  @@map("merchants")
+}
+
+enum Role {
+  SUPER_ADMIN     // platform-level (AppointOps staff) — can inspect health, never chat content
+  MERCHANT_ADMIN  // owns the WhatsApp connection
+  MERCHANT_AGENT  // receptionist/staff — can reply, cannot logout/reconnect
+}
+
+// ----------------------------------------------------------------------------
+// WaSession = one Baileys auth-state per merchant. 1:1 with Merchant.
+// (Named "WaSession" not "WASession" deliberately — Prisma Client only
+// lowercases the FIRST letter of a model name to build the property name,
+// so "WASession" would generate `prisma.wASession`, not `prisma.waSession`.)
+// authState is the encrypted (AES-256-GCM) JSON blob of Baileys creds/keys.
+// Treat authState like a password — it grants full control of the number.
+// ----------------------------------------------------------------------------
+model WaSession {
+  id             String            @id @default(uuid())
+  merchantId     String            @unique
+  merchant       Merchant          @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  status         ConnectionStatus  @default(DISCONNECTED)
+  phoneNumber    String?           // set once CONNECTED (E.164)
+  waJid          String?           // e.g. 91XXXXXXXXXX@s.whatsapp.net
+
+  authStateEnc   Bytes?            // AES-256-GCM ciphertext of Baileys auth creds
+  authStateIv    Bytes?            // 12-byte GCM IV
+  authStateTag   Bytes?            // 16-byte GCM auth tag
+
+  lastQrAt       DateTime?
+  lastConnectedAt DateTime?
+  reconnectAttempts Int            @default(0)
+
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+
+  @@map("wa_sessions")
+}
+
+enum ConnectionStatus {
+  INITIALIZING
+  QR_READY
+  CONNECTED
+  DISCONNECTED
+  RECONNECTING
+  LOGGED_OUT
+  BANNED_SUSPECTED
+}
+
+// ----------------------------------------------------------------------------
+// Contact = a WhatsApp chat thread, scoped per merchant.
+// ----------------------------------------------------------------------------
+model Contact {
+  id          String    @id @default(uuid())
+  merchantId  String
+  merchant    Merchant  @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  waJid       String    // customer's WhatsApp JID
+  displayName String?
+  phoneNumber String?
+
+  optedIn     Boolean   @default(true)  // required before PROMO tier sends
+  lastMessageAt DateTime?
+
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  messages    Message[]
+
+  @@unique([merchantId, waJid]) // same customer number is a distinct contact per merchant
+  @@index([merchantId])
+  @@map("contacts")
+}
+
+// ----------------------------------------------------------------------------
+// Message = one inbound or outbound message.
+// ----------------------------------------------------------------------------
+model Message {
+  id          String        @id @default(uuid())
+  merchantId  String
+  merchant    Merchant      @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  contactId   String
+  contact     Contact       @relation(fields: [contactId], references: [id], onDelete: Cascade)
+
+  direction   Direction
+  type        MessageType   @default(TEXT)
+  tier        MessageTier   @default(TRANSACTIONAL)
+
+  body        String?       // rendered text (after variable substitution)
+  mediaUrl    String?
+  waMessageId String?       // Baileys message key id, for delivery/read receipts
+
+  status      MessageStatus @default(QUEUED)
+  errorReason String?
+
+  queuedAt    DateTime      @default(now())
+  sentAt      DateTime?
+  deliveredAt DateTime?
+  readAt      DateTime?
+
+  @@index([merchantId, contactId])
+  @@index([merchantId, status])
+  @@map("messages")
+}
+
+enum Direction {
+  INBOUND
+  OUTBOUND
+}
+
+enum MessageType {
+  TEXT
+  IMAGE
+  DOCUMENT
+  INVOICE
+}
+
+// Used by the queue to pick delay/backoff tiers — see queue producer.
+// TRANSACTIONAL = reminders/invoices merchant's own customer expects.
+// PROMOTIONAL   = offers/discounts — highest ban risk, strictest throttling + opt-in check.
+enum MessageTier {
+  TRANSACTIONAL
+  PROMOTIONAL
+}
+
+enum MessageStatus {
+  QUEUED
+  SENT
+  DELIVERED
+  READ
+  FAILED
+}
+
+// ----------------------------------------------------------------------------
+// Log = audit trail (connection events, admin actions, queue failures).
+// Never store chat content here — only event metadata.
+// ----------------------------------------------------------------------------
+model Log {
+  id         String   @id @default(uuid())
+  merchantId String?
+  merchant   Merchant? @relation(fields: [merchantId], references: [id], onDelete: SetNull)
+
+  event      String   // e.g. "SESSION_CONNECTED", "QR_GENERATED", "LOGOUT"
+  meta       Json?
+  createdAt  DateTime @default(now())
+
+  @@index([merchantId, createdAt])
+  @@map("logs")
+}
