@@ -18,19 +18,25 @@ datasource db {
 // Merchant = one tenant = one business using AppointOps CRM.
 // ----------------------------------------------------------------------------
 model Merchant {
-  id        String   @id @default(uuid())
-  name      String
-  email     String   @unique
-  phone     String?
-  role      Role     @default(MERCHANT_ADMIN)
-  isActive  Boolean  @default(true)
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  id           String   @id @default(uuid())
+  name         String
+  email        String   @unique
+  passwordHash String?  // bcrypt hash, set via /api/v1/auth/signup — nullable so existing manually-seeded merchants still work
+  phone        String?
+  role         Role     @default(MERCHANT_ADMIN)
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
 
   waSession WaSession?
   contacts  Contact[]
   messages  Message[]
   logs      Log[]
+  apiKeys   ApiKey[]
+  webhooks  WebhookSubscription[]
+  media     Media[]
+  refreshTokens RefreshToken[]
+  settings  MerchantSettings?
 
   @@map("merchants")
 }
@@ -125,6 +131,8 @@ model Message {
   body        String?       // rendered text (after variable substitution)
   mediaUrl    String?
   waMessageId String?       // Baileys message key id, for delivery/read receipts
+  quotedText  String?       // short preview of the message this one was a reply/quote to (customer-initiated replies only)
+  reaction    String?       // emoji the customer reacted with (e.g. "👍") — null means no reaction, or one was removed
 
   status      MessageStatus @default(QUEUED)
   errorReason String?
@@ -147,8 +155,12 @@ enum Direction {
 enum MessageType {
   TEXT
   IMAGE
+  VIDEO
+  AUDIO
   DOCUMENT
   INVOICE
+  LOCATION
+  CONTACT
 }
 
 // Used by the queue to pick delay/backoff tiers — see queue producer.
@@ -182,4 +194,134 @@ model Log {
 
   @@index([merchantId, createdAt])
   @@map("logs")
+}
+
+// ----------------------------------------------------------------------------
+// ApiKey = a long-lived, server-to-server credential (ultramsg-style
+// "instance_id + token"). Unlike JWTs (short-lived, issued via /auth/login
+// for a human/browser session), API keys are meant for a merchant's own CRM
+// backend to call this gateway directly without repeated logins.
+//
+// Only the SHA-256 hash of the key is stored — the raw key is shown to the
+// merchant exactly once at creation time, exactly like Stripe/GitHub/etc.
+// keyPrefix (first 8 chars of the raw key) is stored in plaintext purely so
+// the merchant can recognize which key is which in a list UI without ever
+// re-displaying the secret.
+// ----------------------------------------------------------------------------
+model ApiKey {
+  id         String    @id @default(uuid())
+  merchantId String
+  merchant   Merchant  @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  label      String    // merchant-chosen name, e.g. "Production CRM server"
+  keyPrefix  String    // first 8 chars of the raw key, for display only
+  keyHash    String    @unique // sha256(raw key) — this is what's checked on each request
+
+  isActive   Boolean   @default(true)
+  lastUsedAt DateTime?
+  createdAt  DateTime  @default(now())
+  revokedAt  DateTime?
+
+  @@index([merchantId])
+  @@map("api_keys")
+}
+
+// ----------------------------------------------------------------------------
+// WebhookSubscription = a merchant-configured URL that gets an HTTP POST
+// whenever a subscribed event happens (inbound message, delivery/read ack,
+// connection status change) — the standard pattern for server-to-server
+// WhatsApp gateways (ultramsg, Twilio, etc.) so a CRM backend doesn't need
+// to keep a WebSocket open.
+//
+// `secret` is used to HMAC-sign each delivery (X-AppointOps-Signature
+// header) so the receiving server can verify the payload actually came from
+// this gateway and wasn't spoofed.
+// ----------------------------------------------------------------------------
+model WebhookSubscription {
+  id         String   @id @default(uuid())
+  merchantId String
+  merchant   Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  url        String
+  secret     String   // random, generated at creation — used for HMAC-SHA256 signing
+  events     String[] // subset of: message.received, message.sent, message.delivered, message.read, message.failed, session.status_changed
+  isActive   Boolean  @default(true)
+
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([merchantId])
+  @@map("webhook_subscriptions")
+}
+
+// ----------------------------------------------------------------------------
+// Media = a standalone uploaded file (POST /api/v1/media/upload), decoupled
+// from any specific send. Stored PRIVATELY (storagePath is outside /public,
+// never directly web-reachable) — access only through GET /api/v1/media/:id,
+// which checks the requester's merchantId matches before streaming it back.
+// This is stricter than the existing send-invoice-upload flow, which still
+// writes to /public/uploads (openly reachable by anyone with the URL) — see
+// README for the known inconsistency and why it wasn't unified yet.
+// ----------------------------------------------------------------------------
+model Media {
+  id          String   @id @default(uuid())
+  merchantId  String
+  merchant    Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  filename    String   // original filename, for display/download
+  mimetype    String
+  sizeBytes   Int
+  storagePath String   // absolute path on disk — never exposed in API responses
+
+  createdAt   DateTime @default(now())
+
+  @@index([merchantId])
+  @@map("media")
+}
+
+// ----------------------------------------------------------------------------
+// RefreshToken = long-lived credential used only to mint new short-lived
+// access tokens (POST /api/v1/auth/refresh), so the browser dashboard isn't
+// forced to re-login every time the access JWT expires. Rotated on every
+// use (old one revoked, new one issued) — standard refresh-token hygiene.
+//
+// Like ApiKey, only the hash is stored, and this table is NOT RLS-protected
+// for the same bootstrap reason: /auth/refresh looks the token up BY its
+// hash to discover which merchant it belongs to, before any merchant
+// context can be set.
+// ----------------------------------------------------------------------------
+model RefreshToken {
+  id         String    @id @default(uuid())
+  merchantId String
+  merchant   Merchant  @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  tokenHash  String    @unique
+  expiresAt  DateTime
+  revokedAt  DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([merchantId])
+  @@map("refresh_tokens")
+}
+
+// ----------------------------------------------------------------------------
+// MerchantSettings = per-merchant overrides for the global anti-ban tuning
+// (see src/config/env.ts). Every field is nullable — null means "use the
+// platform default from env.ts". Lets one merchant run slower/more
+// conservative pacing (e.g. a brand-new number still building trust) without
+// affecting every other tenant.
+// ----------------------------------------------------------------------------
+model MerchantSettings {
+  merchantId                 String   @id
+  merchant                   Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  transactionalDelayMinMs    Int?
+  transactionalDelayMaxMs    Int?
+  promotionalDelayMinMs      Int?
+  promotionalDelayMaxMs      Int?
+  promotionalHourlyCap       Int?
+
+  updatedAt                  DateTime @updatedAt
+
+  @@map("merchant_settings")
 }

@@ -7,6 +7,7 @@ import { Role } from "@prisma/client";
 export interface AuthClaims {
   merchantId: string;
   role: Role;
+  via: "jwt" | "apiKey";
 }
 
 declare global {

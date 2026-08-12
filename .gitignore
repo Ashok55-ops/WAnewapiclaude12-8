@@ -5,5 +5,7 @@ sessions/*
 !sessions/.gitkeep
 logs/*
 !logs/.gitkeep
+public/uploads/
+storage/media/
 *.log
 .DS_Store

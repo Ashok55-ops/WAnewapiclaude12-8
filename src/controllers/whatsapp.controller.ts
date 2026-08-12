@@ -7,9 +7,10 @@
 import { Request, Response } from "express";
 import { z } from "zod";
 import { prisma } from "../config/prisma";
-import { startSession, teardownSession, sessionEvents } from "../services/baileys/session-manager";
+import { startSession, teardownSession, reconnectSession, sessionEvents } from "../services/baileys/session-manager";
 import { enqueueSend } from "../services/queue/message-queue";
 import { renderTemplate } from "../utils/template";
+import { resolveMediaForSend } from "./media.controller";
 
 // ----------------------------------------------------------------------------
 // GET /api/v1/whatsapp/qr
@@ -57,11 +58,23 @@ export async function getStatus(req: Request, res: Response): Promise<void> {
   const record = await prisma.waSession.findUnique({ where: { merchantId } });
 
   res.json({
+    sessionId: record?.id ?? null, // WaSession's own row id — a stable "instance id" independent of merchantId, for parity with providers like ultramsg's instance_id
     status: record?.status ?? "DISCONNECTED",
     phoneNumber: record?.phoneNumber ?? null,
     waJid: record?.waJid ?? null,
     lastConnectedAt: record?.lastConnectedAt ?? null,
   });
+}
+
+// ----------------------------------------------------------------------------
+// POST /api/v1/whatsapp/reconnect
+// Explicit soft-restart — reuses existing pairing, no QR re-scan needed.
+// Use when a connection seems stuck rather than waiting for automatic retry.
+// ----------------------------------------------------------------------------
+export async function reconnect(req: Request, res: Response): Promise<void> {
+  const merchantId = req.auth!.merchantId;
+  await reconnectSession(merchantId);
+  res.json({ reconnecting: true });
 }
 
 // ----------------------------------------------------------------------------
@@ -164,6 +177,240 @@ export async function sendInvoice(req: Request, res: Response): Promise<void> {
   });
 
   res.status(202).json({ queued: true, messageId: message.id });
+}
+
+// ----------------------------------------------------------------------------
+// Shared helper for the three handlers below: resolves either a `url` or a
+// `mediaId` (from POST /api/v1/media/upload) into whatever the queue needs.
+// A mediaId resolves to a LOCAL file path — Baileys reads it directly from
+// disk, no HTTP round-trip through our own server required.
+// ----------------------------------------------------------------------------
+const mediaSourceSchema = z
+  .object({
+    waJid: z.string().min(5),
+    url: z.string().url().optional(),
+    mediaId: z.string().uuid().optional(),
+    caption: z.string().optional(),
+    variables: z.record(z.union([z.string(), z.number()])).optional().default({}),
+  })
+  .refine((d) => d.url || d.mediaId, { message: "Provide either `url` or `mediaId`." });
+
+async function resolveSendSource(
+  merchantId: string,
+  data: z.infer<typeof mediaSourceSchema>
+): Promise<{ url: string; mimetype?: string; filename?: string } | { error: string }> {
+  if (data.mediaId) {
+    const media = await resolveMediaForSend(merchantId, data.mediaId);
+    if (!media) return { error: "mediaId not found or does not belong to this merchant." };
+    return { url: media.path, mimetype: media.mimetype, filename: media.filename };
+  }
+  return { url: data.url! };
+}
+
+// ----------------------------------------------------------------------------
+// POST /api/v1/whatsapp/send-image
+// ----------------------------------------------------------------------------
+export async function sendImage(req: Request, res: Response): Promise<void> {
+  const parsed = mediaSourceSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid payload", details: parsed.error.flatten() });
+    return;
+  }
+  const merchantId = req.auth!.merchantId;
+  const source = await resolveSendSource(merchantId, parsed.data);
+  if ("error" in source) {
+    res.status(400).json({ error: source.error });
+    return;
+  }
+
+  const { waJid, caption, variables } = parsed.data;
+  const contact =
+    (await req.db!.contact.findFirst({ where: { waJid } })) ?? (await req.db!.contact.create({ data: { waJid } }));
+  const renderedCaption = caption ? renderTemplate(caption, variables) : undefined;
+
+  const message = await req.db!.message.create({
+    data: {
+      contactId: contact.id,
+      direction: "OUTBOUND",
+      type: "IMAGE",
+      tier: "TRANSACTIONAL",
+      mediaUrl: source.url,
+      body: renderedCaption,
+      status: "QUEUED",
+    },
+  });
+
+  await enqueueSend({
+    merchantId,
+    messageId: message.id,
+    waJid,
+    tier: "TRANSACTIONAL",
+    content: { kind: "media", url: source.url, caption: renderedCaption, mediaType: "image" },
+  });
+
+  res.status(202).json({ queued: true, messageId: message.id });
+}
+
+// ----------------------------------------------------------------------------
+// POST /api/v1/whatsapp/send-video
+// ----------------------------------------------------------------------------
+export async function sendVideo(req: Request, res: Response): Promise<void> {
+  const parsed = mediaSourceSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid payload", details: parsed.error.flatten() });
+    return;
+  }
+  const merchantId = req.auth!.merchantId;
+  const source = await resolveSendSource(merchantId, parsed.data);
+  if ("error" in source) {
+    res.status(400).json({ error: source.error });
+    return;
+  }
+
+  const { waJid, caption, variables } = parsed.data;
+  const contact =
+    (await req.db!.contact.findFirst({ where: { waJid } })) ?? (await req.db!.contact.create({ data: { waJid } }));
+  const renderedCaption = caption ? renderTemplate(caption, variables) : undefined;
+
+  const message = await req.db!.message.create({
+    data: {
+      contactId: contact.id,
+      direction: "OUTBOUND",
+      type: "VIDEO",
+      tier: "TRANSACTIONAL",
+      mediaUrl: source.url,
+      body: renderedCaption,
+      status: "QUEUED",
+    },
+  });
+
+  await enqueueSend({
+    merchantId,
+    messageId: message.id,
+    waJid,
+    tier: "TRANSACTIONAL",
+    content: { kind: "media", url: source.url, caption: renderedCaption, mediaType: "video" },
+  });
+
+  res.status(202).json({ queued: true, messageId: message.id });
+}
+
+// ----------------------------------------------------------------------------
+// POST /api/v1/whatsapp/send-document
+// Generic version of send-invoice (same mechanics, not invoice-specific
+// naming/type) — accepts url OR mediaId like send-image/send-video above.
+// ----------------------------------------------------------------------------
+export async function sendDocument(req: Request, res: Response): Promise<void> {
+  const parsed = mediaSourceSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid payload", details: parsed.error.flatten() });
+    return;
+  }
+  const merchantId = req.auth!.merchantId;
+  const source = await resolveSendSource(merchantId, parsed.data);
+  if ("error" in source) {
+    res.status(400).json({ error: source.error });
+    return;
+  }
+
+  const { waJid, caption, variables } = parsed.data;
+  const contact =
+    (await req.db!.contact.findFirst({ where: { waJid } })) ?? (await req.db!.contact.create({ data: { waJid } }));
+  const renderedCaption = caption ? renderTemplate(caption, variables) : undefined;
+
+  const message = await req.db!.message.create({
+    data: {
+      contactId: contact.id,
+      direction: "OUTBOUND",
+      type: "DOCUMENT",
+      tier: "TRANSACTIONAL",
+      mediaUrl: source.url,
+      body: renderedCaption,
+      status: "QUEUED",
+    },
+  });
+
+  await enqueueSend({
+    merchantId,
+    messageId: message.id,
+    waJid,
+    tier: "TRANSACTIONAL",
+    content: {
+      kind: "media",
+      url: source.url,
+      caption: renderedCaption,
+      mediaType: "document",
+      mimetype: source.mimetype,
+      filename: source.filename,
+    },
+  });
+
+  res.status(202).json({ queued: true, messageId: message.id });
+}
+// pass a URL directly.
+// ----------------------------------------------------------------------------
+const sendInvoiceUploadFieldsSchema = z.object({
+  waJid: z.string().min(5),
+  caption: z.string().optional(),
+  variables: z.string().optional(), // JSON string, parsed below
+});
+
+export async function sendInvoiceUpload(req: Request, res: Response): Promise<void> {
+  if (!req.file) {
+    res.status(400).json({ error: "No file uploaded. Attach it under the 'file' field." });
+    return;
+  }
+
+  const parsed = sendInvoiceUploadFieldsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid payload", details: parsed.error.flatten() });
+    return;
+  }
+
+  let variables: Record<string, string | number> = {};
+  if (parsed.data.variables) {
+    try {
+      variables = JSON.parse(parsed.data.variables);
+    } catch {
+      res.status(400).json({ error: "`variables` must be a valid JSON string." });
+      return;
+    }
+  }
+
+  const { waJid, caption } = parsed.data;
+  const merchantId = req.auth!.merchantId;
+
+  // Publicly reachable URL for the file we just saved to public/uploads/<merchantId>/<file>
+  const fileUrl = `${req.protocol}://${req.get("host")}/uploads/${merchantId}/${req.file.filename}`;
+
+  const contact =
+    (await req.db!.contact.findFirst({ where: { waJid } })) ??
+    (await req.db!.contact.create({ data: { waJid } }));
+
+  const renderedCaption = caption ? renderTemplate(caption, variables) : undefined;
+  const mediaType: "document" | "image" = req.file.mimetype === "application/pdf" ? "document" : "image";
+
+  const message = await req.db!.message.create({
+    data: {
+      contactId: contact.id,
+      direction: "OUTBOUND",
+      type: mediaType === "document" ? "INVOICE" : "IMAGE",
+      tier: "TRANSACTIONAL",
+      mediaUrl: fileUrl,
+      body: renderedCaption,
+      status: "QUEUED",
+    },
+  });
+
+  await enqueueSend({
+    merchantId,
+    messageId: message.id,
+    waJid,
+    tier: "TRANSACTIONAL",
+    content: { kind: "media", url: fileUrl, caption: renderedCaption, mediaType },
+  });
+
+  res.status(202).json({ queued: true, messageId: message.id, fileUrl });
 }
 
 // ----------------------------------------------------------------------------
